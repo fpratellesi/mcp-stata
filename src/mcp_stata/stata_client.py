@@ -156,6 +156,62 @@ def _get_polars_available() -> bool:
     return _POLARS_AVAILABLE
 
 # ============================================================================
+# GRAPH-PIPELINE GATING (performance)
+# ============================================================================
+# The graph detection/caching pipeline (pre-command full graph inventory +
+# post-command retry polling, all serialized under the exec lock) runs on EVERY
+# command, although the overwhelming majority produce no graph. We skip it ONLY
+# when the command's leading verb is a known, never-graphing, non-prefix
+# command. Anything not on this allowlist (unknown/new commands, prefixes like
+# `by:`/`quietly:`, multi-line blocks, name()/saving() options) keeps the full
+# pipeline, so a figure is never silently dropped.
+# Toggle via MCP_STATA_GRAPH_AUTODETECT:
+#   "smart" (default) = allowlist gating; "always" = legacy (never skip);
+#   "off" = never run the pipeline for single commands.
+_NONGRAPH_LEADING_CMDS = frozenset({
+    "summarize", "su", "sum", "describe", "d", "desc", "list", "l", "display", "di", "dis",
+    "generate", "gen", "g", "egen", "replace", "drop", "keep", "sort", "gsort", "rename", "ren",
+    "label", "la", "lab", "recode", "merge", "append", "use", "save", "saveold", "sysuse", "webuse",
+    "import", "export", "collapse", "contract", "reshape", "encode", "decode", "destring", "tostring",
+    "format", "order", "move", "aorder", "clonevar", "compress", "clear", "count", "codebook",
+    "inspect", "assert", "duplicates", "isid", "tabulate", "tab", "ta", "tab1", "tab2", "table",
+    "tabstat", "correlate", "corr", "pwcorr", "mean", "proportion", "ratio", "total",
+    "ci", "ttest", "prtest", "sdtest", "ranksum", "signrank", "kwallis", "regress", "reg", "areg",
+    "xtreg", "reghdfe", "ivregress", "ivreg2", "logit", "logistic", "probit", "ologit", "oprobit",
+    "mlogit", "poisson", "nbreg", "glm", "tobit", "heckman", "cloglog", "mixed", "melogit",
+    "stcox", "streg", "stset", "predict", "test", "testparm", "lincom", "nlcom", "contrast",
+    "estimates", "est", "ereturn", "return", "scalar", "matrix", "local", "global", "macro",
+    "set", "putexcel", "putdocx", "esttab", "estout", "outreg2", "outreg", "tabout", "log",
+    "char", "note", "notes", "dataex", "frame", "frames", "cd", "pwd",
+})
+
+
+def _command_may_produce_graph(code: str) -> bool:
+    """Conservative check: True unless the command is a known non-graph command.
+
+    Safety-biased - returns True for anything uncertain (prefixes, multi-statement
+    blocks, unknown verbs) so the graph pipeline still runs and no figure is lost.
+    """
+    mode = os.getenv("MCP_STATA_GRAPH_AUTODETECT", "smart").strip().lower()
+    if mode == "always":
+        return True
+    if mode == "off":
+        return False
+    stripped = (code or "").strip()
+    if not stripped:
+        return False
+    # Multi-statement / multi-line / prefix commands (`by:`, `quietly:`, `svy:`,
+    # `bysort ... :`) - we can't be sure what runs, so keep the pipeline.
+    if "\n" in stripped or ";" in stripped or ":" in stripped:
+        return True
+    first = stripped.split(None, 1)[0].lower().strip(",")
+    # An explicit graph-saving/naming option anywhere also forces detection.
+    if "name(" in stripped or "saving(" in stripped:
+        return True
+    return first not in _NONGRAPH_LEADING_CMDS
+
+
+# ============================================================================
 # MODULE-LEVEL DISCOVERY CACHE
 # ============================================================================
 # This cache ensures Stata discovery runs exactly once per process lifetime
@@ -3313,6 +3369,15 @@ class StataClient:
 
         code = self._maybe_rewrite_graph_name_in_command(code)
         self._invalidate_macro_cache_if_needed(code)
+        # Skip the (expensive, exec-lock-serialized) graph pipeline for commands
+        # that provably can't produce a graph. Biased to keep the pipeline
+        # whenever uncertain, so figures are never silently dropped. This removes
+        # the pre-command full graph inventory and the post-command retry polling
+        # from the large majority of commands (summarize/regress/gen/...) that
+        # draw nothing.
+        if (auto_cache_graphs or emit_graph_ready) and not _command_may_produce_graph(code):
+            auto_cache_graphs = False
+            emit_graph_ready = False
         auto_cache_graphs = auto_cache_graphs or emit_graph_ready
         total_lines = 0  # Commands (not do-files) do not have line-based progress
 
