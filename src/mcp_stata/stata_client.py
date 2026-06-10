@@ -5114,12 +5114,44 @@ class StataClient:
                                         values.append(
                                             [self._normalize_stata_value(v) for v in row[:trunc_cols]]
                                         )
-                                    matrices_payload[name] = {
+                                    # Include row/column names so coefficients can be mapped
+                                    # to variable names (the colnames of e(b)/e(V) ARE the
+                                    # predictor names). Without these, the JSON matrix cannot
+                                    # be interpreted without re-scraping the text table.
+                                    colnames = rownames = None
+                                    try:
+                                        cn = Matrix.getColNames(key)
+                                        if cn:
+                                            colnames = [str(c) for c in cn[:trunc_cols]]
+                                    except Exception:
+                                        colnames = None
+                                    try:
+                                        rn = Matrix.getRowNames(key)
+                                        if rn:
+                                            rownames = [str(r) for r in rn[:trunc_rows]]
+                                    except Exception:
+                                        rownames = None
+                                    payload_entry = {
                                         "rows": rows,
                                         "cols": cols,
                                         "truncated": rows > trunc_rows or cols > trunc_cols,
                                         "values": values,
                                     }
+                                    if colnames is not None:
+                                        payload_entry["colnames"] = colnames
+                                    if rownames is not None:
+                                        payload_entry["rownames"] = rownames
+                                    # For a 1xK coefficient vector (e.g. e(b)) also emit a
+                                    # tidy {term: value} map for direct consumption.
+                                    if (
+                                        colnames is not None
+                                        and len(values) == 1
+                                        and len(values[0]) == len(colnames)
+                                    ):
+                                        payload_entry["coefs"] = {
+                                            colnames[i]: values[0][i] for i in range(len(colnames))
+                                        }
+                                    matrices_payload[name] = payload_entry
                                 except Exception:
                                     continue
                             if matrices_payload:
