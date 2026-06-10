@@ -1069,6 +1069,7 @@ async def stata_run(
     exclude_pattern: Optional[str] = None,
     read_only: bool = False,
     allow_unsafe_paths: bool = False,
+    return_results: bool = False,
 ) -> ToolEnvelope | str:
     """Executes Stata code or a .do file.
 
@@ -1100,6 +1101,11 @@ async def stata_run(
         strip_smcl: If True, removes Stata SMCL tags from the output for readability.
         filter_pattern: Optional regex to include only matching lines in the output.
         exclude_pattern: Optional regex to omit matching lines from the output.
+        return_results: If True (sync mode only), after a successful run attach a
+            structured `estimation_results` block (e(cmd), N, r2, rmse, and the
+            e(b)/e(V) coefficient matrices with variable names) under data, so a
+            client gets typed coefficients without a second round-trip or
+            scraping the text table.
 
     Returns:
         For sync calls: The execution output (JSON or raw text). Note: the return
@@ -1309,6 +1315,19 @@ async def stata_run(
                 "risk": risk,
                 "read_only": read_only,
             }
+            # Optionally surface structured estimation results inline so the
+            # client gets typed coefficients (with variable names) in one call.
+            if return_results and result.success:
+                try:
+                    est = await _estimation_snapshot(session_id)
+                    if est and est.get("cmd"):
+                        formatted.data["estimation_results"] = est
+                        formatted.next_actions.append(
+                            "Structured estimates are in data.estimation_results "
+                            "(coefficient names under matrices.b.colnames/coefs)."
+                        )
+                except Exception as exc:
+                    logger.warning("return_results estimation snapshot failed: %s", exc)
             formatted.warnings.extend(warnings)
         return formatted
 
