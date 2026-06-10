@@ -5,7 +5,7 @@ import inspect
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.fastmcp import Context, FastMCP, Image
 from mcp.server.fastmcp.utilities import logging as fastmcp_logging
 import mcp.types as types
 from .stata_client import StataClient
@@ -2436,6 +2436,336 @@ async def _run_one(session, code: str, *, strip_smcl: bool = True, emit_graph: b
         },
     )
     return CommandResponse.model_validate(result_dict)
+
+
+def _fmt_num(v: Any, nd: int = 6) -> str:
+    if v is None:
+        return ""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    if f != f:  # NaN
+        return ""
+    return f"{f:.{nd}g}"
+
+
+def _coef_rows_from_table(mat: dict[str, Any]) -> list[dict[str, Any]]:
+    """Turn an r(table)-shaped matrix payload (rows=stats, cols=terms) into per-term rows."""
+    rn = [str(x).lower() for x in (mat.get("rownames") or [])]
+    cn = [str(x) for x in (mat.get("colnames") or [])]
+    vals = mat.get("values") or []
+    idx = {rn[i]: vals[i] for i in range(min(len(rn), len(vals)))}
+
+    def cell(label: str, j: int):
+        row = idx.get(label)
+        return row[j] if (row is not None and j < len(row)) else None
+
+    rows = []
+    tkey = "t" if "t" in idx else ("z" if "z" in idx else None)
+    for j, term in enumerate(cn):
+        rows.append({
+            "term": term,
+            "b": cell("b", j),
+            "se": cell("se", j),
+            "stat": cell(tkey, j) if tkey else None,
+            "p": cell("pvalue", j),
+            "ll": cell("ll", j),
+            "ul": cell("ul", j),
+        })
+    return rows
+
+
+def _format_coef_table(rows: list[dict[str, Any]], fmt: str, title: str | None = None) -> str:
+    fmt = (fmt or "markdown").lower()
+    headers = ["term", "coef", "std.err.", "stat", "p", "ci_low", "ci_high"]
+    body = [[r["term"], _fmt_num(r["b"]), _fmt_num(r["se"]), _fmt_num(r["stat"]),
+             _fmt_num(r["p"], 4), _fmt_num(r["ll"]), _fmt_num(r["ul"])] for r in rows]
+    if fmt == "csv":
+        import csv as _csv
+        import io as _io
+        buf = _io.StringIO()
+        w = _csv.writer(buf)
+        w.writerow(headers)
+        w.writerows(body)
+        return buf.getvalue()
+    if fmt in ("latex", "tex"):
+        cols = "l" + "r" * (len(headers) - 1)
+        lines = [f"% {title}" if title else "% regression table",
+                 "\\begin{tabular}{" + cols + "}", "\\hline"]
+        lines.append(" & ".join(headers) + " \\\\")
+        lines.append("\\hline")
+        for r in body:
+            lines.append(" & ".join(str(c) for c in r) + " \\\\")
+        lines += ["\\hline", "\\end{tabular}"]
+        return "\n".join(lines)
+    # markdown (default)
+    md = []
+    if title:
+        md.append(f"**{title}**\n")
+    md.append("| " + " | ".join(headers) + " |")
+    md.append("|" + "|".join(["---"] * len(headers)) + "|")
+    for r in body:
+        md.append("| " + " | ".join(str(c) for c in r) + " |")
+    return "\n".join(md)
+
+
+@mcp.tool(structured_output=True)
+@log_call
+async def stata_run_batch(
+    commands: list[str],
+    stop_on_error: bool = True,
+    strip_smcl: bool = True,
+    return_results: bool = False,
+    session_id: str = "default",
+    as_json: bool = False,
+) -> ToolEnvelope | str:
+    """Run an ordered list of Stata commands in ONE call; returns per-step rc/output.
+
+    Lets a client run a small pipeline (load -> clean -> estimate) without N
+    separate tool round-trips. By default it stops at the first failing command.
+
+    Args:
+        commands: Ordered list of Stata command strings (one command per item).
+        stop_on_error: If True (default), stop at the first command with rc!=0.
+        strip_smcl: Strip SMCL formatting tags from each step's output.
+        return_results: If True, attach structured estimation_results to any step
+            that left e(cmd) set (e.g. a regression step).
+        session_id: Target Stata session.
+    """
+    _log_tool_call("stata_run_batch")
+    session = await session_manager.get_or_create_session(session_id)
+    steps: list[dict[str, Any]] = []
+    overall_success = True
+    for i, code in enumerate(commands):
+        res = await _run_one(session, code, strip_smcl=strip_smcl)
+        step: dict[str, Any] = {
+            "index": i,
+            "command": code,
+            "rc": res.rc,
+            "success": res.success,
+            "stdout": _truncate_text(res.stdout),
+            "error": res.error.message if res.error else None,
+        }
+        if return_results and res.success:
+            try:
+                est = await _estimation_snapshot(session_id)
+                if est and est.get("cmd"):
+                    step["estimation_results"] = est
+            except Exception as exc:
+                logger.warning("batch return_results failed at step %s: %s", i, exc)
+        steps.append(step)
+        if not res.success:
+            overall_success = False
+            if stop_on_error:
+                break
+    envelope = _build_envelope(
+        tool="stata_run_batch",
+        success=overall_success,
+        session_id=session_id,
+        data={"steps": steps, "ran": len(steps), "total": len(commands),
+              "stopped_early": (not overall_success and stop_on_error)},
+        next_actions=([] if overall_success else
+                      ["A command failed; inspect steps[].error/stdout. Re-run with stop_on_error=False to run all regardless."]),
+    )
+    return _envelope_legacy_json(envelope) if as_json else envelope
+
+
+@mcp.tool()
+@log_call
+async def stata_view_graph(
+    graph_name: Optional[str] = None,
+    format: str = "png",
+    session_id: str = "default",
+    max_bytes: int = 3_000_000,
+):
+    """Export a Stata graph and return it as a VIEWABLE image.
+
+    Unlike stata_manage_graphs (which returns only a file path), this returns the
+    rendered figure inline as image content, so a multimodal client can actually
+    inspect the plot. PNG is recommended for viewing.
+
+    Args:
+        graph_name: Name of the graph in memory (defaults to the active graph).
+        format: 'png' (recommended, viewable) or 'svg'.
+        session_id: Target Stata session.
+        max_bytes: If the rendered image exceeds this, return the path instead.
+    """
+    _log_tool_call("stata_view_graph")
+    fmt = (format or "png").strip().lower()
+    if fmt not in ("png", "svg"):
+        fmt = "png"
+    session = await session_manager.get_or_create_session(session_id)
+    try:
+        export_path = await session.call("export_graph", {"graph_name": graph_name, "format": fmt})
+    except Exception as exc:
+        return f"Failed to export graph{(' ' + graph_name) if graph_name else ''}: {exc}. " \
+               f"Use stata_manage_graphs(action='list') to see available graphs."
+    try:
+        with open(export_path, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        return f"Graph exported to {export_path} but could not be read: {exc}"
+    if len(data) > max_bytes:
+        return (f"Graph rendered to {export_path} ({len(data)} bytes) - too large to inline "
+                f"(>{max_bytes}). Open the file directly.")
+    return Image(data=data, format=fmt)
+
+
+@mcp.tool(structured_output=True)
+@log_call
+async def stata_export_table(
+    path: Optional[str] = None,
+    format: str = "markdown",
+    title: Optional[str] = None,
+    session_id: str = "default",
+    as_json: bool = False,
+    allow_unsafe_paths: bool = False,
+) -> ToolEnvelope | str:
+    """Export the most recent estimation results as a coefficient table.
+
+    Builds a tidy table (term, coef, std.err., t/z, p, 95% CI) from r(table) - no
+    external package required - in markdown / csv / latex. Call this immediately
+    after an estimation command (regress, logit, ...). Optionally writes to `path`.
+
+    Args:
+        path: Optional output file. Extension is informational; `format` controls content.
+        format: 'markdown' (default), 'csv', or 'latex'.
+        title: Optional table title.
+        session_id: Target Stata session.
+    """
+    _log_tool_call("stata_export_table")
+    session = await session_manager.get_or_create_session(session_id)
+    stored = await session.call(
+        "get_stored_results",
+        {"include_matrices": True, "matrix_max_rows": 20, "matrix_max_cols": 500, "force_fresh": True},
+    )
+    r_mat = (stored.get("r", {}) or {}).get("_matrices", {}) or {}
+    e_mat = (stored.get("e", {}) or {}).get("_matrices", {}) or {}
+    table_mat = r_mat.get("table") or e_mat.get("table")
+    rows: list[dict[str, Any]] = []
+    if table_mat and table_mat.get("colnames"):
+        rows = _coef_rows_from_table(table_mat)
+    elif e_mat.get("b") and e_mat["b"].get("coefs"):
+        # Fallback: coefficients only (no SE/t/p available without r(table)).
+        rows = [{"term": k, "b": v, "se": None, "stat": None, "p": None, "ll": None, "ul": None}
+                for k, v in e_mat["b"]["coefs"].items()]
+    if not rows:
+        envelope = _build_envelope(
+            tool="stata_export_table", success=False, session_id=session_id,
+            error=ErrorEnvelope(message="No estimation results found. Run an estimation command "
+                                        "(e.g. regress) immediately before stata_export_table."),
+        )
+        return _envelope_legacy_json(envelope) if as_json else envelope
+
+    e_part = stored.get("e", {}) or {}
+    rendered = _format_coef_table(rows, format, title=title or e_part.get("cmd"))
+    artifact = None
+    write_warn = None
+    if path:
+        allowed, reason = _path_is_allowed(path)
+        if not allowed and not allow_unsafe_paths:
+            envelope = _build_envelope(
+                tool="stata_export_table", success=False, session_id=session_id,
+                error=ErrorEnvelope(message=reason or "Path is not allowed."),
+                warnings=["Set allow_unsafe_paths=True only when you explicitly trust the path."],
+            )
+            return _envelope_legacy_json(envelope) if as_json else envelope
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(rendered)
+            artifact = _artifact_from_path(path, kind="table", title=title, format_hint=format)
+        except OSError as exc:
+            write_warn = f"Could not write table to {path}: {exc}"
+
+    envelope = _build_envelope(
+        tool="stata_export_table",
+        success=True,
+        session_id=session_id,
+        data={"format": format, "cmd": e_part.get("cmd"), "n_terms": len(rows),
+              "table": rendered, "rows": rows},
+        artifacts=[artifact] if artifact else [],
+        warnings=[write_warn] if write_warn else [],
+    )
+    return _envelope_legacy_json(envelope) if as_json else envelope
+
+
+@mcp.tool(structured_output=True)
+@log_call
+async def stata_margins(
+    marginlist: str = "",
+    at: Optional[str] = None,
+    options: Optional[str] = None,
+    plot: bool = False,
+    plot_name: str = "mcp_margins",
+    session_id: str = "default",
+    as_json: bool = False,
+) -> ToolEnvelope | str:
+    """Run `margins` (AMEs / predicted values / contrasts) after an estimation command.
+
+    Optionally draws `marginsplot`; view the figure with
+    stata_view_graph(graph_name=<plot_name>).
+
+    Args:
+        marginlist: The margins marginlist (e.g. "foreign" or "" for overall).
+        at: Contents of an at() option, e.g. "mpg=(10 20 30)".
+        options: Extra margins options appended after the comma (e.g. "dydx(mpg)").
+        plot: If True, run marginsplot and export the figure.
+        plot_name: Name for the marginsplot graph.
+        session_id: Target Stata session.
+    """
+    _log_tool_call("stata_margins")
+    session = await session_manager.get_or_create_session(session_id)
+    cmd = "margins"
+    if marginlist.strip():
+        cmd += f" {marginlist.strip()}"
+    opts = []
+    if at:
+        opts.append(f"at({at})")
+    if options:
+        opts.append(options.strip())
+    if opts:
+        cmd += ", " + " ".join(opts)
+
+    res = await _run_one(session, cmd, strip_smcl=True)
+    if not res.success:
+        envelope = _build_envelope(
+            tool="stata_margins", success=False, session_id=session_id,
+            data={"command": cmd, "rc": res.rc, "stdout": _truncate_text(res.stdout)},
+            error=res.error,
+            next_actions=["margins requires a preceding estimation command (regress, logit, ...)."],
+        )
+        return _envelope_legacy_json(envelope) if as_json else envelope
+
+    # Structured margins table from r(table).
+    stored = await session.call(
+        "get_stored_results",
+        {"include_matrices": True, "matrix_max_rows": 20, "matrix_max_cols": 500, "force_fresh": True},
+    )
+    table_mat = (stored.get("r", {}) or {}).get("_matrices", {}).get("table")
+    margin_rows = _coef_rows_from_table(table_mat) if (table_mat and table_mat.get("colnames")) else []
+
+    plot_warn = None
+    if plot:
+        # marginsplot requires `margins` to be the immediately-preceding command,
+        # and fetching the structured table above ran intervening commands. Re-run
+        # margins and marginsplot as ONE consecutive block (single bundle, no
+        # bookkeeping in between) so marginsplot sees margins as previous.
+        plot_block = f"{cmd}\nmarginsplot, name({plot_name}, replace)"
+        plot_res = await _run_one(session, plot_block, strip_smcl=True, emit_graph=True)
+        if not plot_res.success:
+            plot_warn = f"marginsplot failed (rc={plot_res.rc}): " + (plot_res.error.message if plot_res.error else "")
+
+    envelope = _build_envelope(
+        tool="stata_margins",
+        success=True,
+        session_id=session_id,
+        data={"command": cmd, "rc": res.rc, "stdout": _truncate_text(res.stdout),
+              "margins": margin_rows, "plotted": plot, "plot_name": plot_name if plot else None},
+        warnings=[plot_warn] if plot_warn else [],
+        next_actions=([f"View the figure with stata_view_graph(graph_name='{plot_name}')."] if plot and not plot_warn else []),
+    )
+    return _envelope_legacy_json(envelope) if as_json else envelope
 
 
 @mcp.tool(structured_output=True)
