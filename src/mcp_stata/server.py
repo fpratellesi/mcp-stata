@@ -1927,8 +1927,12 @@ def _path_is_allowed(path_str: str) -> tuple[bool, str | None]:
     return False, "Path is outside the allowed project and temp roots."
 
 
+_DATA_FILE_EXTS = (".dta", ".do", ".csv", ".txt", ".tsv", ".xlsx", ".xls", ".xlsm")
+
+
 def _looks_like_path(value: str) -> bool:
-    return value.endswith(".dta") or value.endswith(".do") or "/" in value or value.startswith("~")
+    low = value.lower()
+    return low.endswith(_DATA_FILE_EXTS) or "/" in value or "\\" in value or value.startswith("~")
 
 
 def _extract_quoted_paths(code: str) -> list[str]:
@@ -2374,6 +2378,79 @@ async def stata_doctor(
             "Use stata_manage_session(action='detect', include_packages=True) to inspect package coverage.",
             "Run stata_project_reproducibility_report for a broader project snapshot.",
         ],
+    )
+    return _envelope_legacy_json(envelope) if as_json else envelope
+
+
+async def _run_one(session, code: str, *, strip_smcl: bool = True, emit_graph: bool = False) -> CommandResponse:
+    """Run a single Stata command through the worker dispatch and return a CommandResponse."""
+    result_dict = await session.call(
+        "run_command",
+        {
+            "code": code,
+            "strip_smcl": strip_smcl,
+            "filter_pattern": None,
+            "exclude_pattern": None,
+            "options": {"echo": True, "emit_graph_ready": emit_graph},
+        },
+    )
+    return CommandResponse.model_validate(result_dict)
+
+
+@mcp.tool(structured_output=True)
+@log_call
+async def stata_save_data(
+    path: str,
+    replace: bool = True,
+    format: Optional[str] = None,
+    session_id: str = "default",
+    as_json: bool = False,
+    allow_unsafe_paths: bool = False,
+) -> ToolEnvelope | str:
+    """Save / export the in-memory dataset to .dta, .csv, or .xlsx.
+
+    Format is inferred from the path extension unless `format` ('dta'|'csv'|'excel')
+    is given. Returns an artifact reference to the written file.
+    """
+    _log_tool_call("stata_save_data")
+    allowed, reason = _path_is_allowed(path)
+    if not allowed and not allow_unsafe_paths:
+        envelope = _build_envelope(
+            tool="stata_save_data", success=False, session_id=session_id,
+            error=ErrorEnvelope(message=reason or "Path is not allowed."),
+            warnings=["Set allow_unsafe_paths=True only when you explicitly trust the path."],
+        )
+        return _envelope_legacy_json(envelope) if as_json else envelope
+
+    low = path.lower()
+    fmt = (format or "").strip().lower()
+    if not fmt:
+        if low.endswith((".csv", ".txt", ".tsv")):
+            fmt = "csv"
+        elif low.endswith((".xlsx", ".xls", ".xlsm")):
+            fmt = "excel"
+        else:
+            fmt = "dta"
+    p = path.replace("\\", "/")
+    rep = ", replace" if replace else ""
+    if fmt == "csv":
+        cmd = f'export delimited using "{p}"{rep}'
+    elif fmt == "excel":
+        cmd = f'export excel using "{p}", firstrow(variables)' + (" replace" if replace else "")
+    else:
+        cmd = f'save "{p}"{rep}'
+
+    session = await session_manager.get_or_create_session(session_id)
+    res = await _run_one(session, cmd, strip_smcl=True)
+    artifact = _artifact_from_path(path, kind="dataset", title=os.path.basename(path), format_hint=fmt) if res.success else None
+    envelope = _build_envelope(
+        tool="stata_save_data",
+        success=res.success,
+        session_id=session_id,
+        data={"command": cmd, "rc": res.rc, "path": path, "format": fmt,
+              "stdout": _truncate_text(res.stdout)},
+        error=res.error,
+        artifacts=[artifact] if artifact else [],
     )
     return _envelope_legacy_json(envelope) if as_json else envelope
 
