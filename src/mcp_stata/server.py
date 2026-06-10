@@ -2322,7 +2322,21 @@ async def stata_doctor(
     as_json: bool = False,
 ) -> ToolEnvelope | str:
     """Run a deterministic environment and smoke-test diagnostic for mcp-stata."""
+    # A dedicated session keeps the doctor's `sysuse auto, clear` smoke test from
+    # clobbering the caller's loaded data, but it must be torn down afterwards:
+    # previously the extra Stata process leaked for the server's lifetime
+    # (doubling memory/license footprint per doctor call).
     doctor_session_id = f"{session_id}__doctor"
+    try:
+        return await _stata_doctor_impl(doctor_session_id, as_json)
+    finally:
+        try:
+            await session_manager.stop_session(doctor_session_id)
+        except Exception as exc:
+            logger.warning("Failed to tear down doctor session %s: %s", doctor_session_id, exc)
+
+
+async def _stata_doctor_impl(doctor_session_id: str, as_json: bool) -> ToolEnvelope | str:
     await session_manager.get_or_create_session(doctor_session_id)
     checks = []
     artifacts: list[ArtifactRef] = []

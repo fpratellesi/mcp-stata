@@ -47,6 +47,20 @@ class StataSession:
         self.command_count = 0
         self._max_history_entries = int(os.getenv("MCP_STATA_MAX_SESSION_HISTORY", "200"))
         self._snapshot_timeout_seconds = float(os.getenv("MCP_STATA_HISTORY_SNAPSHOT_TIMEOUT", "1.5"))
+        # Opt-out for the per-command history snapshot: it fires a full extra
+        # get_session_state worker round-trip (serializing variables + stored
+        # results + dataset state) after EVERY stateful command, even though most
+        # callers never read history_diff. MCP_STATA_TRACK_HISTORY=0 skips it
+        # (command_count still increments; only the snapshot round-trip is skipped).
+        self._track_history = os.getenv("MCP_STATA_TRACK_HISTORY", "1").strip().lower() not in ("0", "false", "no", "off")
+        # Bound synchronous commands so a hung Stata command (stray `pause`,
+        # `more`, modal call, or an unbreakable loop) cannot stall a client
+        # forever. 0 / empty = unbounded (legacy behavior). Default 600s.
+        _ct = os.getenv("MCP_STATA_COMMAND_TIMEOUT", "600").strip()
+        try:
+            self._command_timeout_seconds: Optional[float] = float(_ct) if _ct and float(_ct) > 0 else None
+        except ValueError:
+            self._command_timeout_seconds = 600.0
         self._history: List[_SessionSnapshot] = []
         self._last_diff_snapshot: Optional[_SessionSnapshot] = None
         self._history_lock = asyncio.Lock()
@@ -71,10 +85,17 @@ class StataSession:
 
     async def _listen_to_worker(self):
         loop = asyncio.get_running_loop()
+        # The poll interval bounds how stale a worker result/log chunk can be, so
+        # it adds up to one interval of latency to every command. Default lowered
+        # from 200ms to 50ms (and idle sleep 10ms -> 5ms); both env-tunable.
+        # (A blocking conn.recv() in the executor would be zero-latency, but on
+        # Windows spawn + a live stdio transport it wedges worker init.)
+        poll_interval = max(0.005, float(os.getenv("MCP_STATA_IPC_POLL_MS", "50")) / 1000.0)
+        idle_sleep = max(0.001, float(os.getenv("MCP_STATA_IPC_IDLE_MS", "5")) / 1000.0)
         try:
             while self._listener_running:
                 # Use poll with timeout to allow checking self._listener_running and asyncio cancellation
-                if await loop.run_in_executor(None, self._parent_conn.poll, 0.2):
+                if await loop.run_in_executor(None, self._parent_conn.poll, poll_interval):
                     try:
                         msg = await loop.run_in_executor(None, self._parent_conn.recv)
                         await self._handle_worker_msg(msg)
@@ -83,7 +104,7 @@ class StataSession:
                         break
                 else:
                     # Give the event loop a chance to process other tasks and check cancellation
-                    await asyncio.sleep(0.01)
+                    await asyncio.sleep(idle_sleep)
         except asyncio.CancelledError:
             self._listener_running = False
             raise
@@ -183,9 +204,21 @@ class StataSession:
             try:
                 return await asyncio.wait_for(asyncio.shield(future), timeout=timeout_seconds)
             except asyncio.TimeoutError as e:
+                # Recover the worker so the session stays usable: without a break
+                # the worker keeps running the timed-out command and every
+                # subsequent call queues behind it (the worker is single-threaded).
+                try:
+                    self._parent_conn.send({"type": "break"})
+                except Exception as be:
+                    logger.warning(f"Failed to send break after timeout for session {self.id}: {be}")
+                try:
+                    await asyncio.wait_for(asyncio.shield(future), timeout=3.0)
+                except Exception:
+                    pass
                 self._cleanup_listeners(msg_id)
                 raise TimeoutError(
-                    f"Timed out waiting for worker response to {method} after {timeout_seconds}s"
+                    f"Stata command timed out after {timeout_seconds}s and was interrupted. "
+                    f"For long-running work, call stata_run with background=True. (method={method})"
                 ) from e
         except asyncio.CancelledError:
             logger.info(f"Cancellation requested for command {method}:{msg_id} in session {self.id}")
@@ -332,20 +365,22 @@ class StataSession:
             args,
             notify_log=notify_log,
             notify_progress=notify_progress,
+            timeout_seconds=self._command_timeout_seconds,
         )
 
         if method in self._STATEFUL_METHODS:
             self.command_count += 1
-            try:
-                await self._record_post_command_snapshot()
-            except Exception:
-                logger.warning(
-                    "Failed to record session snapshot for %s command #%s in session %s",
-                    method,
-                    self.command_count,
-                    self.id,
-                    exc_info=True,
-                )
+            if self._track_history:
+                try:
+                    await self._record_post_command_snapshot()
+                except Exception:
+                    logger.warning(
+                        "Failed to record session snapshot for %s command #%s in session %s",
+                        method,
+                        self.command_count,
+                        self.id,
+                        exc_info=True,
+                    )
         return result
 
     async def set_profile(self, code: Optional[str]):
@@ -458,7 +493,11 @@ class SessionManager:
         
         # Wait for the session to be ready or fail, even if it was already created by another call.
         # Give it more time to start up on CI (especially Stata's first init).
-        timeout = 45.0 # Increased from 30.0 for CI stability
+        # Env-configurable, default raised to 180s: the old hard 45s ceiling was
+        # SHORTER than discovery's 120s pre-flight subprocess, so a slow cold
+        # Stata boot could be declared failed while still initializing
+        # successfully. The is_alive() check below still fails fast on a crash.
+        timeout = float(os.getenv("MCP_STATA_INIT_TIMEOUT", "180"))
         start_time = asyncio.get_running_loop().time()
         while session.status == "starting" and asyncio.get_running_loop().time() - start_time < timeout:
             if not session._process.is_alive():
