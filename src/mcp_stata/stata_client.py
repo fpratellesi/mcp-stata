@@ -6001,15 +6001,20 @@ class StataClient:
         exclude_pattern: Optional[str] = None,
     ) -> CommandResponse:
         src = source.strip()
-        clear_suffix = ", clear" if clear else ""
+        src_lower = src.lower()
+        clear_suffix = ", clear" if clear else ""   # comma-style options (use / import delimited)
+        clear_opt = " clear" if clear else ""        # space-style options (import excel)
 
-        if src.startswith("sysuse "):
-            cmd = f"{src}{clear_suffix}"
-        elif src.startswith("webuse "):
-            cmd = f"{src}{clear_suffix}"
-        elif src.startswith("use "):
-            cmd = f"{src}{clear_suffix}"
-        elif "://" in src or src.endswith(".dta") or os.path.sep in src:
+        # If a full command verb is supplied, respect it verbatim (the caller
+        # controls options). Otherwise route by file extension; CSV/Excel paths
+        # previously fell through to `use`, which errors on non-.dta files.
+        if src_lower.startswith(("sysuse ", "webuse ", "use ", "import ", "infile ", "insheet ", "odbc ")):
+            cmd = src
+        elif src_lower.endswith((".csv", ".txt", ".tsv")):
+            cmd = f'import delimited "{src}"{clear_suffix}'
+        elif src_lower.endswith((".xlsx", ".xls", ".xlsm")):
+            cmd = f'import excel "{src}", firstrow{clear_opt}'
+        elif "://" in src or src_lower.endswith(".dta") or os.path.sep in src:
             cmd = f'use "{src}"{clear_suffix}'
         else:
             cmd = f"sysuse {src}{clear_suffix}"
