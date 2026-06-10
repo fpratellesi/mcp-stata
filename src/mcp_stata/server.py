@@ -696,10 +696,18 @@ def _artifact_refs_from_result(result: CommandResponse) -> list[ArtifactRef]:
 def _truncate_text(text: str | None, limit: int = 5000) -> str | None:
     if not text or len(text) <= limit:
         return text
+    # Keep BOTH ends. Stata estimation output puts the model-fit header
+    # (N, F, R-squared, RMSE) ABOVE the coefficient table, so tail-only
+    # truncation silently dropped it. Head+tail preserves the summary stats
+    # and the coefficients, with an explicit marker for what was elided.
+    head = limit // 2
+    tail = limit - head
+    dropped = len(text) - head - tail
     return (
-        f"\n... [truncated: {len(text)} total characters, showing tail only. "
-        "Use stata_read_log for full output] ...\n"
-        + text[-limit:]
+        text[:head]
+        + f"\n\n... [truncated: {dropped} of {len(text)} characters omitted from the middle; "
+        "showing head + tail. Use stata_read_log for full output] ...\n\n"
+        + text[-tail:]
     )
 
 
@@ -709,7 +717,7 @@ def _command_data(result: CommandResponse) -> dict[str, Any]:
         "rc": result.rc,
         "stdout": _truncate_text(result.stdout),
         "stderr": _truncate_text(result.stderr),
-        "smcl_output": None,
+        "smcl_output": _truncate_text(getattr(result, "smcl_output", None)),
     }
 
 
@@ -2119,7 +2127,7 @@ async def stata_research_audit(
         },
         warnings=warnings,
         next_actions=[
-            "Use stata_data_audit guidance to investigate flagged variables in more detail.",
+            "Use stata_inspect_data (action='codebook' or 'summary') to investigate flagged variables in more detail.",
             "Run stata_publication_check after estimation outputs are ready.",
         ],
     )
